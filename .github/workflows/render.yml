@@ -1,0 +1,134 @@
+name: Talevia video render
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "preview = ছবি দিয়ে ম্যাপ চেক (দ্রুত), full = পুরো ভিডিও"
+        type: choice
+        options: [full, preview]
+        default: full
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: |
+          ZIP=$(ls -t talevia*.zip Talevia*.zip *.zip 2>/dev/null | head -n 1)
+          test -n "$ZIP" || { echo "::error::রিপোজিটরিতে কোনো zip ফাইল নেই"; exit 1; }
+          echo "Using $ZIP"
+          mkdir work && unzip -q "$ZIP" -d work
+          DIR=$(dirname "$(find work -name package.json -not -path '*/node_modules/*' | head -n 1)")
+          mv "$DIR" project
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install
+        working-directory: project
+        run: npm install --no-audit --no-fund
+      - name: Download satellite map tiles and country borders
+        working-directory: project
+        run: npm run data
+      - name: Pack
+        run: tar --exclude=node_modules -cf project.tar project
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prepared
+          path: project.tar
+          retention-days: 1
+
+  preview:
+    if: inputs.mode == 'preview'
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepared
+      - run: tar -xf project.tar
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Render check pictures
+        working-directory: project
+        run: |
+          npm install --no-audit --no-fund
+          mkdir -p out/preview
+          npx remotion bundle src/index.ts --out-dir=bundle
+          for s in 2 5 7 10.5 15 22 25 37 39.5 48 55 66 72 79.5 84 96 100.5 104 109.3; do
+            F=$(python3 -c "print(int($s*60))")
+            npx remotion still bundle Talevia "out/preview/at-${s}s.jpg" --frame=$F --image-format=jpeg --jpeg-quality=85 --timeout=120000
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-pictures
+          path: project/out/preview
+
+  render:
+    if: inputs.mode == 'full'
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepared
+      - run: tar -xf project.tar
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Render part ${{ matrix.part }}
+        working-directory: project
+        run: |
+          npm install --no-audit --no-fund
+          TOTAL=6582; SIZE=$(( (TOTAL + 7) / 8 ))
+          FROM=$(( ${{ matrix.part }} * SIZE )); TO=$(( FROM + SIZE - 1 ))
+          if [ $TO -ge $TOTAL ]; then TO=$(( TOTAL - 1 )); fi
+          npx remotion render src/index.ts Talevia out/part-${{ matrix.part }}.mp4 --frames=$FROM-$TO --muted --concurrency=100% --timeout=120000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: project/out/part-${{ matrix.part }}.mp4
+          retention-days: 1
+
+  join:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepared
+      - run: tar -xf project.tar
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Join video and sound
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          cd project && npm install --no-audit --no-fund && mkdir -p out
+          npx tsx scripts/mix-audio.ts out/audio.wav
+          for i in 0 1 2 3 4 5 6 7; do echo "file '$GITHUB_WORKSPACE/parts/part-$i.mp4'"; done > out/list.txt
+          ffmpeg -v error -f concat -safe 0 -i out/list.txt -i out/audio.wav -map 0:v -map 1:a -c:v copy -c:a aac -b:a 256k -movflags +faststart out/Talevia_Country_Shapes.mp4
+          ffprobe -v error -show_entries format=duration:stream=width,height,r_frame_rate -of compact out/Talevia_Country_Shapes.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Talevia-video
+          path: project/out/Talevia_Country_Shapes.mp4
+      - name: Put the MP4 in Releases (easy mobile download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "video-${{ github.run_number }}" project/out/Talevia_Country_Shapes.mp4 --repo "$GITHUB_REPOSITORY" --title "Talevia video ${{ github.run_number }}" --notes "1080x1920, 60fps"
